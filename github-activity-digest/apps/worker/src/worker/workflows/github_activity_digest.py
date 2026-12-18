@@ -31,7 +31,7 @@ MAX_PAGES = 10
 BODY_PREVIEW_CHARS = 1500
 SUMMARY_BATCH_SIZE = 20
 DISCORD_API_BASE_URL = "https://discord.com/api/v10"
-DISCORD_MESSAGE_LIMIT = 4000
+DISCORD_MESSAGE_LIMIT = 2000
 DISCORD_SEND_DELAY_SECONDS = 1.0
 DISCORD_MAX_SEND_ATTEMPTS = 6
 
@@ -377,8 +377,11 @@ async def post_discord_dm(discord_user_id: str | None, content: str) -> None:
             body = response.json()
             code = body.get("code")
             message = body.get("message")
+            errors = body.get("errors")
             if code is not None or message:
                 detail = f" (code {code}: {message})"
+            if errors:
+                detail += f" errors={json.dumps(errors)[:300]}"
         except ValueError:
             pass
         raise workflows.WorkflowError(
