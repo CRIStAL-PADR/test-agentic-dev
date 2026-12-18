@@ -31,8 +31,6 @@ MAX_PAGES = 10
 BODY_PREVIEW_CHARS = 1500
 SUMMARY_BATCH_SIZE = 20
 DISCORD_API_BASE_URL = "https://discord.com/api/v10"
-DISCORD_MESSAGE_LIMIT = 2000
-DISCORD_SEND_DELAY_SECONDS = 1.0
 DISCORD_MAX_SEND_ATTEMPTS = 6
 
 _REPO_PATTERN = re.compile(r"^(?P<owner>[A-Za-z0-9_.-]+)/(?P<name>[A-Za-z0-9_.-]+)$")
@@ -154,28 +152,6 @@ def _parse_pull_request(raw: dict) -> PullRequestInfo | None:
     )
 
 
-def _chunk_message(content: str, limit: int = DISCORD_MESSAGE_LIMIT) -> list[str]:
-    """Split a message into Discord-sized chunks, breaking on line boundaries."""
-    if len(content) <= limit:
-        return [content]
-    chunks: list[str] = []
-    current = ""
-    for line in content.splitlines(keepends=True):
-        while len(line) > limit:
-            if current:
-                chunks.append(current)
-                current = ""
-            chunks.append(line[:limit])
-            line = line[limit:]
-        if len(current) + len(line) > limit:
-            chunks.append(current)
-            current = ""
-        current += line
-    if current:
-        chunks.append(current)
-    return chunks
-
-
 def _format_section(title: str, entries: list[tuple[PullRequestInfo, str]], empty: str) -> str:
     lines = [f"**{title} ({len(entries)})**"]
     if not entries:
@@ -209,6 +185,15 @@ def _format_digest(
         ),
     ]
     return "\n\n".join(parts)
+
+
+def _format_short_message(repo: str, since: str, merged_count: int, pending_count: int) -> str:
+    """Short Discord message accompanying the digest attached as a .md file."""
+    return (
+        f"**Digest GitHub — {repo} (depuis le {since})** — "
+        f"{merged_count} PRs fusionnées, {pending_count} en attente de revue. "
+        "Digest complet en pièce jointe."
+    )
 
 
 def _build_summary_messages(batch: list[PullRequestInfo]) -> list[dict]:
@@ -360,10 +345,15 @@ def _parse_retry_after(value: str | None, default: float = 1.0) -> float:
 
 @workflows.activity(
     name="github-digest-post-discord",
-    start_to_close_timeout=timedelta(seconds=900),
+    start_to_close_timeout=timedelta(seconds=120),
     retry_policy_max_attempts=1,
 )
-async def post_discord_dm(discord_user_id: str | None, content: str) -> None:
+async def post_discord_dm(
+    discord_user_id: str | None,
+    short_message: str,
+    digest_markdown: str,
+    filename: str,
+) -> None:
     import asyncio
     import os
 
@@ -394,37 +384,39 @@ async def post_discord_dm(discord_user_id: str | None, content: str) -> None:
     user_id = discord_user_id or os.environ.get("DISCORD_USER_ID", "")
     if not user_id:
         raise workflows.WorkflowError("discord_user_id_missing", non_retryable=True)
-    headers = {"Authorization": f"Bot {token}", "Content-Type": "application/json"}
     async with httpx.AsyncClient(
-        base_url=DISCORD_API_BASE_URL, timeout=15, follow_redirects=False
+        base_url=DISCORD_API_BASE_URL, timeout=30, follow_redirects=False
     ) as http:
         channel_response = await http.post(
-            "/users/@me/channels", headers=headers, json={"recipient_id": user_id}
+            "/users/@me/channels",
+            headers={"Authorization": f"Bot {token}", "Content-Type": "application/json"},
+            json={"recipient_id": user_id},
         )
         require_ok(channel_response)
         channel_id = channel_response.json().get("id")
         if not isinstance(channel_id, str):
             raise workflows.WorkflowError("discord_dm_channel_missing", non_retryable=True)
-        for chunk in _chunk_message(content):
-            # Rate limits are handled per chunk: only the refused message is retried,
-            # after the delay Discord asks for, so already-sent chunks are never resent.
-            for _attempt in range(DISCORD_MAX_SEND_ATTEMPTS):
-                message_response = await http.post(
-                    f"/channels/{channel_id}/messages",
-                    headers=headers,
-                    json={"content": chunk},
-                )
-                if message_response.status_code == 429:
-                    delay = _parse_retry_after(message_response.headers.get("Retry-After"))
-                    await asyncio.sleep(min(delay + 0.5, 30.0))
-                    continue
-                require_ok(message_response)
-                break
-            else:
-                raise workflows.WorkflowError(
-                    "discord_rate_limit_persistent", non_retryable=True
-                )
-            await asyncio.sleep(DISCORD_SEND_DELAY_SECONDS)
+        # One message: short text + the full digest as a .md attachment. httpx sets
+        # the multipart Content-Type with its boundary; only Authorization is passed.
+        for _attempt in range(DISCORD_MAX_SEND_ATTEMPTS):
+            message_response = await http.post(
+                f"/channels/{channel_id}/messages",
+                headers={"Authorization": f"Bot {token}"},
+                data={"payload_json": json.dumps({"content": short_message})},
+                files={
+                    "files[0]": (filename, digest_markdown.encode("utf-8"), "text/markdown")
+                },
+            )
+            if message_response.status_code == 429:
+                delay = _parse_retry_after(message_response.headers.get("Retry-After"))
+                await asyncio.sleep(min(delay + 0.5, 30.0))
+                continue
+            require_ok(message_response)
+            break
+        else:
+            raise workflows.WorkflowError(
+                "discord_rate_limit_persistent", non_retryable=True
+            )
 
 
 @workflows.workflow.define(name="github-activity-digest", on_behalf_of=True)
@@ -450,7 +442,11 @@ class GitHubActivityDigestWorkflow:
 
         posted = False
         if not data.dry_run:
-            await post_discord_dm(data.discord_user_id, digest)
+            short_message = _format_short_message(
+                f"{owner}/{repo}", since, len(merged), len(pending)
+            )
+            filename = f"digest-{owner}-{repo}-{since}.md"
+            await post_discord_dm(data.discord_user_id, short_message, digest, filename)
             posted = True
 
         return DigestOutput(

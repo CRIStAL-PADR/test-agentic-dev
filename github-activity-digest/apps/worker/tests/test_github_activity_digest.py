@@ -20,7 +20,7 @@ from worker.workflows.github_activity_digest import (
     PullRequestInfo,
     SummariesBatch,
     SummarizedPullRequest,
-    _chunk_message,
+    _format_short_message,
     _extract_tool_items,
     _format_digest,
     _parse_repo,
@@ -117,21 +117,13 @@ class TestPureHelpers:
         with pytest.raises(workflows.WorkflowError):
             _extract_tool_items(result)
 
-    def test_chunk_message_short_content_single_chunk(self) -> None:
-        assert _chunk_message("hello", limit=100) == ["hello"]
-
-    def test_chunk_message_splits_on_line_boundaries(self) -> None:
-        content = "a" * 60 + "\n" + "b" * 60 + "\n" + "c" * 60
-        chunks = _chunk_message(content, limit=100)
-        assert all(len(chunk) <= 100 for chunk in chunks)
-        assert "".join(chunks) == content
-        assert len(chunks) == 3
-
-    def test_chunk_message_splits_oversized_line(self) -> None:
-        content = "x" * 250
-        chunks = _chunk_message(content, limit=100)
-        assert [len(chunk) for chunk in chunks] == [100, 100, 50]
-        assert "".join(chunks) == content
+    def test_format_short_message(self) -> None:
+        message = _format_short_message("acme/widgets", "2025-06-01", 3, 5)
+        assert "acme/widgets" in message
+        assert "2025-06-01" in message
+        assert "3 PRs fusionnées, 5 en attente de revue" in message
+        assert "pièce jointe" in message
+        assert len(message) < 2000
 
     def test_format_digest_sections_links_and_summaries(self) -> None:
         merged = [
@@ -205,7 +197,7 @@ class _MockActivities:
     """Activity mocks registered under the real activity names."""
 
     def __init__(self) -> None:
-        self.posted: list[tuple[str | None, str]] = []
+        self.posted: list[tuple[str | None, str, str, str]] = []
 
     def activities(self) -> list:
         post_calls = self.posted
@@ -235,8 +227,13 @@ class _MockActivities:
             )
 
         @workflows.activity(name="github-digest-post-discord")
-        async def mock_post(discord_user_id: str | None, content: str) -> None:
-            post_calls.append((discord_user_id, content))
+        async def mock_post(
+            discord_user_id: str | None,
+            short_message: str,
+            digest_markdown: str,
+            filename: str,
+        ) -> None:
+            post_calls.append((discord_user_id, short_message, digest_markdown, filename))
 
         return [mock_fetch_merged, mock_fetch_pending, mock_summarize, mock_post]
 
@@ -270,8 +267,12 @@ class TestWorkflow:
         assert "• #1 — Résumé de la PR 1. — https://x/1" in result["digest"]
         assert "• #2 — Résumé de la PR 2. — https://x/2" in result["digest"]
         assert len(mocks.posted) == 1
-        assert mocks.posted[0][0] == "42"
-        assert mocks.posted[0][1] == result["digest"]
+        user_id, short_message, digest_markdown, filename = mocks.posted[0]
+        assert user_id == "42"
+        assert "acme/widgets" in short_message
+        assert "1 PRs fusionnées, 1 en attente de revue" in short_message
+        assert digest_markdown == result["digest"]
+        assert filename == "digest-acme-widgets-2025-06-01.md"
 
     async def test_dry_run_skips_discord(self, temporal_env: WorkflowEnvironment) -> None:
         mocks = _MockActivities()
