@@ -32,6 +32,8 @@ BODY_PREVIEW_CHARS = 1500
 SUMMARY_BATCH_SIZE = 20
 DISCORD_API_BASE_URL = "https://discord.com/api/v10"
 DISCORD_MESSAGE_LIMIT = 2000
+DISCORD_SEND_DELAY_SECONDS = 1.0
+DISCORD_MAX_SEND_ATTEMPTS = 6
 
 _REPO_PATTERN = re.compile(r"^(?P<owner>[A-Za-z0-9_.-]+)/(?P<name>[A-Za-z0-9_.-]+)$")
 _DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -345,12 +347,24 @@ async def summarize_pull_requests(batch: list[PullRequestInfo]) -> SummariesBatc
     return parsed
 
 
+def _parse_retry_after(value: str | None, default: float = 1.0) -> float:
+    """Parse a Discord Retry-After header (seconds, possibly fractional)."""
+    if value is None:
+        return default
+    try:
+        seconds = float(value)
+    except ValueError:
+        return default
+    return max(seconds, 0.0)
+
+
 @workflows.activity(
     name="github-digest-post-discord",
-    start_to_close_timeout=timedelta(seconds=60),
+    start_to_close_timeout=timedelta(seconds=900),
     retry_policy_max_attempts=1,
 )
 async def post_discord_dm(discord_user_id: str | None, content: str) -> None:
+    import asyncio
     import os
 
     import httpx
@@ -358,17 +372,17 @@ async def post_discord_dm(discord_user_id: str | None, content: str) -> None:
     def require_ok(response: httpx.Response) -> None:
         if response.status_code in {200, 201, 204}:
             return
-        retryable = response.status_code in {429, 502, 503, 504}
-        next_retry_delay = None
-        if response.status_code == 429:
-            try:
-                next_retry_delay = timedelta(seconds=int(response.headers.get("Retry-After", "1")))
-            except ValueError:
-                next_retry_delay = timedelta(seconds=1)
+        detail = ""
+        try:
+            body = response.json()
+            code = body.get("code")
+            message = body.get("message")
+            if code is not None or message:
+                detail = f" (code {code}: {message})"
+        except ValueError:
+            pass
         raise workflows.WorkflowError(
-            f"discord_http_{response.status_code}",
-            non_retryable=not retryable,
-            next_retry_delay=next_retry_delay,
+            f"discord_http_{response.status_code}{detail}", non_retryable=True
         )
 
     token = os.environ.get("DISCORD_BOT_TOKEN", "")
@@ -389,12 +403,25 @@ async def post_discord_dm(discord_user_id: str | None, content: str) -> None:
         if not isinstance(channel_id, str):
             raise workflows.WorkflowError("discord_dm_channel_missing", non_retryable=True)
         for chunk in _chunk_message(content):
-            message_response = await http.post(
-                f"/channels/{channel_id}/messages",
-                headers=headers,
-                json={"content": chunk},
-            )
-            require_ok(message_response)
+            # Rate limits are handled per chunk: only the refused message is retried,
+            # after the delay Discord asks for, so already-sent chunks are never resent.
+            for _attempt in range(DISCORD_MAX_SEND_ATTEMPTS):
+                message_response = await http.post(
+                    f"/channels/{channel_id}/messages",
+                    headers=headers,
+                    json={"content": chunk},
+                )
+                if message_response.status_code == 429:
+                    delay = _parse_retry_after(message_response.headers.get("Retry-After"))
+                    await asyncio.sleep(min(delay + 0.5, 30.0))
+                    continue
+                require_ok(message_response)
+                break
+            else:
+                raise workflows.WorkflowError(
+                    "discord_rate_limit_persistent", non_retryable=True
+                )
+            await asyncio.sleep(DISCORD_SEND_DELAY_SECONDS)
 
 
 @workflows.workflow.define(name="github-activity-digest", on_behalf_of=True)

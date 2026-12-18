@@ -24,6 +24,7 @@ from worker.workflows.github_activity_digest import (
     _extract_tool_items,
     _format_digest,
     _parse_repo,
+    _parse_retry_after,
     _parse_since,
     _list_merged_pull_requests,
     _list_pending_pull_requests,
@@ -82,6 +83,19 @@ class TestPureHelpers:
     def test_parse_since_rejects_invalid(self, value: str) -> None:
         with pytest.raises(workflows.WorkflowError):
             _parse_since(value)
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            (None, 1.0),
+            ("2.5", 2.5),
+            ("0", 0.0),
+            ("abc", 1.0),
+            ("-3", 0.0),
+        ],
+    )
+    def test_parse_retry_after(self, value: str | None, expected: float) -> None:
+        assert _parse_retry_after(value) == expected
 
     def test_extract_tool_items_reads_bare_list(self) -> None:
         assert _extract_tool_items(_tool_result([{"number": 1}])) == [{"number": 1}]
